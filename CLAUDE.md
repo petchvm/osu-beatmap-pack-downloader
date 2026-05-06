@@ -4,222 +4,169 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**osu-beatmap-pack-downloader** is a Python CLI tool for downloading osu! beatmap packs from packs.ppy.sh. It uses multi-threaded downloads with intelligent URL pattern detection, resume capability, and comprehensive progress tracking.
+**osu-beatmap-pack-downloader** is a Tkinter desktop GUI for downloading osu! beatmap packs from packs.ppy.sh. It ships as a single Windows .exe via PyInstaller — end users do not install Python or `uv`. The codebase is GUI-only; there is no CLI argparse layer.
 
 ## Entry Point
 
-The main application is located at `src/osu_beatmap_pack_downloader/cli.py`. Users invoke it via the CLI command `osu-downloader` (defined in `pyproject.toml` under `[project.scripts]`).
+`src/osu_beatmap_pack_downloader/app.py:main` — the `osu-downloader` script entry point in `pyproject.toml`. Launching it opens the GUI.
 
-**To run the application:**
 ```bash
-uv run osu-downloader --start 1580 --end 1590
+uv run osu-downloader     # dev mode
 ```
 
 ## Architecture
 
-### Core Classes
+The package has four small modules. Keep responsibilities tight:
 
-**DownloadManager** (`cli.py:35-372`)
-- Orchestrates multi-threaded downloads using `ThreadPoolExecutor` and `queue.Queue`
-- Implements producer-consumer pattern: main thread populates queue, worker threads consume
-- Each worker gets its own `requests.Session` with:
-  - HTTP retry logic (3 attempts with exponential backoff)
-  - Connection pooling via `HTTPAdapter`
-  - Browser-like headers to avoid detection
-- **Key methods:**
-  - `download_pack()` - Main download logic with URL pattern fallback
-  - `_download_worker()` - Worker thread function
-  - `_progress_reporter()` - Dedicated daemon thread for non-blocking progress updates
+| Module | Responsibility |
+|---|---|
+| `core.py` | `DownloadManager` (threaded download engine) and `ConfigManager` (JSON state). No console I/O, no GUI imports. Pushes events through a `DownloadListener`. |
+| `listener.py` | `DownloadListener` ABC + `NullListener` no-op default. Decouples the engine from any specific frontend. |
+| `paths.py` | Resolves `%APPDATA%\osu-beatmap-pack-downloader\` for config/log, `~/Downloads/osu_packs\` as default download dir, and `sys._MEIPASS`-aware bundled-asset paths for PyInstaller frozen mode. |
+| `app.py` | Tkinter GUI, `TkListener`, `TkLogHandler`, first-run dialog, settings dialog, system tray (pystray). `main()` lives here. |
+| `pyinstaller_entry.py` (repo root) | Bootstrap script for the frozen build. PyInstaller treats its entry script as bare `__main__`, so we need this thin wrapper for the relative imports inside `app.py` to resolve. Dev mode (`uv run osu-downloader`) ignores it and uses the `pyproject.toml` script entry directly. |
 
-**ConfigManager** (`cli.py:375-425`)
-- Handles JSON persistence in `osu_downloader_config.json`
-- Tracks `completed_packs` and `failed_packs` arrays
-- Persists user settings (threads, chunk_size, download_dir, etc.)
+### `DownloadManager` — `core.py`
 
-### Threading Model
+Threaded with `concurrent.futures.ThreadPoolExecutor`; each worker pulls pack numbers off `queue.Queue`. Per-worker `requests.Session` with `urllib3.Retry` (3 attempts, exponential backoff for 429/5xx) and connection pooling.
 
-- **Main thread:** Populates download queue
-- **Worker threads (default: 3):** Process queue items concurrently
-- **Progress reporter thread:** Daemon thread that updates console every second
+**Listener events** (called from worker threads — implementations must be thread-safe):
+- `on_pack_queued/start/progress/complete/skipped/cancelled/all_complete`
 
-Pattern: Producer-consumer with thread-safe `queue.Queue()`
+**Control events**:
+- `cancel()` — sets `cancel_event`; chunk loop and inter-pack sleep both check it.
+- `pause(pack_num)` / `resume(pack_num)` — per-pack `threading.Event` (set = running, clear = paused). The chunk loop calls `pause_evt.wait()` before each chunk.
+- `is_paused(pack_num)` / `get_progress_snapshot()` — read-only inspection.
 
-### URL Pattern Detection
+### `ConfigManager` — `core.py`
 
-For each pack, the downloader tries 3 URL patterns in order:
-1. `https://packs.ppy.sh/S{num}%20-%20osu%21%20Beatmap%20Pack%20%23{num}.zip`
-2. `https://packs.ppy.sh/S{num}%20-%20Beatmap%20Pack%20%23{num}.zip`
-3. `https://packs.ppy.sh/S{num}%20-%20Beatmap%20Pack%20%23{num}.7z`
+JSON-backed at `paths.config_path()` (= `%APPDATA%\osu-beatmap-pack-downloader\config.json`). The full schema:
 
-Returns 404 handling: Moves to next pattern, marks as failed if all patterns fail.
+```json
+{
+  "download_dir": "<user-confirmed path>",
+  "threads": 3,
+  "chunk_size": 8192,
+  "delay": true,
+  "resume": true,
+  "bandwidth_limit": null,
+  "completed_packs": [],
+  "failed_packs": [],
+  "gui": {
+    "window_geometry": "1100x700+200+100",
+    "last_range_start": 1,
+    "last_range_end": 100,
+    "minimize_to_tray": true,
+    "log_panel_visible": true
+  }
+}
+```
 
-### Resume Capability
+`get_gui(key, default)` / `set_gui(key, value)` are the only API the GUI should use to touch the `gui` block.
 
-- Downloads use `.part` extension for incomplete files
-- HTTP Range headers request missing bytes: `Range: bytes={existing_size}-`
-- On completion, `.part` file is atomically renamed to final name
-- Controlled via `--no-resume` flag
+### URL pattern detection
 
-### Progress Tracking
+`_get_download_urls()` in `core.py` returns three URL patterns per pack; each is tried in order, with HEAD-then-stream-GET. 404 → next pattern. All three fail → pack marked failed.
 
-- Non-blocking: Separate daemon thread prevents I/O blocking
-- Updates every 1 second
-- Uses ANSI escape codes (`\033[K`) for clean terminal updates
-- Displays: overall progress percentage, per-pack progress, download speeds
+### Threading model with the GUI
+
+```
+GUI thread (Tk mainloop)
+  ↑ root.after(100, drain) ─────── queue.Queue ────────┐
+                                                        │
+DownloadManagerThread (background)                     │
+  └── start_downloads()                                │
+        └── ThreadPoolExecutor → workers ─── TkListener.on_*  ──┘
+                                              TkLogHandler.emit ─┘
+```
+
+Worker callbacks never touch widgets. They put `(kind, payload)` tuples into the GUI's `queue.Queue`, which the main thread drains on each `after()` tick and applies to widgets.
+
+### Frozen vs dev path resolution
+
+`paths.bundled_asset(rel)` returns `sys._MEIPASS/rel` when `sys.frozen` is set (inside the .exe), otherwise `<repo_root>/rel`. This is how `assets/icon.ico` is found in both modes.
 
 ## Dependencies
 
-**Runtime (declared in pyproject.toml):**
-- `requests>=2.31.0` - HTTP client for downloads
-- `urllib3>=2.0.0` - Retry logic utilities
+Runtime (`pyproject.toml`):
+- `requests`, `urllib3` — HTTP
+- `pystray`, `pillow` — system tray icon
 
-**No development dependencies currently defined.**
+Dev:
+- `pyinstaller` — release builds
 
-## Common Commands
+Tkinter is stdlib (Python 3.13's bundled tk).
 
-### Development Setup
+## Common commands
+
 ```bash
-# Clone and install
-git clone <repo-url>
-cd osu-beatmap-pack-downloader
-uv sync                    # Create venv, install deps, create lockfile
-
-# Install in editable mode
-uv pip install -e .
-
-# Run from source
-uv run osu-downloader --help
-```
-
-### Running the Application
-```bash
-# Basic usage
-uv run osu-downloader --start 1580 --end 1590
-
-# With custom settings
-uv run osu-downloader --start 1580 --end 1590 --threads 5 --chunk-size 16384
-
-# Retry failed downloads
-uv run osu-downloader --retry-failed
-
-# Debug mode
-uv run osu-downloader --start 1580 --end 1590 --log-level DEBUG
-```
-
-### Package Management
-```bash
-# Add new dependency
-uv add <package-name>
-
-# Update dependencies
+# Dev setup
 uv sync
 
-# View dependency tree
-uv pip list
+# Run GUI from source
+uv run osu-downloader
+
+# Build the Windows .exe locally
+uv run pyinstaller osu-downloader.spec
+# → dist/osu-downloader.exe
+
+# Add a runtime dep
+uv add <package>
+
+# Add a dev dep
+uv add --dev <package>
 ```
 
 ## State Management
 
-**Configuration File:** `osu_downloader_config.json`
-```json
-{
-  "download_dir": "./osu_packs",
-  "threads": 3,
-  "chunk_size": 8192,
-  "delay": true,
-  "completed_packs": [1589, 1590],
-  "failed_packs": []
-}
-```
+| File | Path | Purpose |
+|---|---|---|
+| `config.json` | `%APPDATA%\osu-beatmap-pack-downloader\` | Persistent settings, completed/failed pack lists, window geometry |
+| `osu_downloader.log` | `%APPDATA%\osu-beatmap-pack-downloader\` | Full log history (all levels) |
+| Beatmap packs | User-chosen `download_dir` (default `~/Downloads/osu_packs\`) | Final `.zip`/`.7z` files |
+| `*.part` | In `download_dir` | Partial downloads, used for resume; never auto-deleted |
 
-**Runtime Files (gitignored):**
-- `osu_downloader_config.json` - Persistent state
-- `osu_downloader.log` - Detailed logs
-- `osu_packs/` - Default download directory
-- `*.part` - Partial downloads
+The legacy CLI used to write `osu_downloader_config.json` and `osu_downloader.log` next to the working directory — those names are still in `.gitignore` for back-compat but are no longer used.
 
-## Key Patterns and Conventions
+## Building releases
 
-### Session Pooling
-Each worker thread creates its own `requests.Session` with retry configuration:
-```python
-session = requests.Session()
-retry_strategy = Retry(
-    total=3,
-    backoff_factor=1,
-    status_forcelist=[429, 500, 502, 503, 504]
-)
-adapter = HTTPAdapter(max_retries=retry_strategy)
-session.mount("http://", adapter)
-session.mount("https://", adapter)
-```
+`osu-downloader.spec` is the PyInstaller config. Key choices:
+- Entry is `pyinstaller_entry.py` (NOT `app.py`) — running `app.py` as bare `__main__` breaks relative imports.
+- `console=False` — no flashing console window on launch. Flip to `True` temporarily when diagnosing a frozen-build crash; the windowed bootloader swallows tracebacks.
+- `onefile=True` — one .exe; users get a single file. Trade-off: ~2s first-launch unpack to a temp dir.
+- `upx=False` — UPX-packed .exes trip Defender SmartScreen; not worth the size win for unsigned releases.
+- `datas=[('assets/icon.ico', 'assets')]` — bundles the icon into `_MEIPASS/assets/`.
+- `hiddenimports=collect_submodules('pystray') + collect_submodules('PIL')` — covers their dynamic imports.
 
-### Error Handling
-- Network errors: Caught per-pack, logged, marked in `failed_packs`
-- 404 responses: Try next URL pattern
-- Partial downloads: Resume via HTTP Range headers
-- Config errors: Gracefully handle missing/corrupt JSON
+The release workflow `.github/workflows/release.yml` triggers on `v*` tag pushes, runs the spec on `windows-latest`, and attaches `dist/osu-downloader.exe` to a GitHub Release. `workflow_dispatch` is also enabled for manual builds (output goes to artifacts, not a Release).
 
-### Logging Strategy
-- Dual output: Console (INFO level) + file (all levels)
-- Structured format: `%(asctime)s - %(levelname)s - %(message)s`
-- File location: Same directory as execution
-- Configurable via `--log-level` flag
+## Making changes
 
-### Bandwidth Limiting
-Optional per-thread bandwidth limit using `time.sleep()` calculations:
-```python
-if bandwidth_limit:
-    elapsed = time.time() - chunk_start
-    expected = chunk_size / (bandwidth_limit * 1024 * 1024)
-    if elapsed < expected:
-        time.sleep(expected - elapsed)
-```
+### Engine vs GUI
 
-## Project Structure
+- A change to **download behaviour** (URL patterns, retry, resume, bandwidth, listener events) → `core.py`. Must remain GUI-agnostic.
+- A change to **UI** (widgets, dialogs, layout, tray) → `app.py`.
+- A change to **where files live** → `paths.py`.
 
-```
-osu-beatmap-pack-downloader/
-├── src/
-│   └── osu_beatmap_pack_downloader/
-│       ├── __init__.py          # Package version and metadata
-│       └── cli.py               # Main application (511 lines)
-├── pyproject.toml              # uv-managed dependencies, CLI entry point
-├── uv.lock                     # Locked dependency versions (COMMIT THIS)
-├── README.md                   # User documentation
-├── LICENSE                     # MIT License
-└── .gitignore                  # Ignores .venv, runtime files, etc.
-```
+### Adding a listener event
 
-## Important Notes
+1. Add the method to `DownloadListener` in `listener.py` (with a no-op default body).
+2. Call `self.listener.<method>(...)` from the relevant point in `core.py`.
+3. Handle it in `TkListener._put` and the corresponding `_handle_event` branch in `app.py`.
 
-- **Python Version:** Requires 3.13+ (specified in `pyproject.toml`)
-- **uv.lock:** This is an application, not a library - commit the lockfile for reproducibility
-- **Entry Point:** Users should use `osu-downloader` command, not `python cli.py`
-- **Delays:** Random 0.5-1.5s delays between downloads respect server load (can disable with `--no-delay`)
-- **No Tests:** No test suite currently exists
+### Adding a config field
 
-## Making Changes
+1. Add a default in `ConfigManager._load_config` via `cfg.setdefault(...)`.
+2. Surface it in `SettingsDialog` (`app.py`) if user-facing.
+3. Update the schema table above.
 
-### Adding a New Feature
-1. Modify `src/osu_beatmap_pack_downloader/cli.py`
-2. Update README.md with new usage examples
-3. Test with `uv run osu-downloader`
-4. Update this CLAUDE.md if architecture changes
+### Bumping the version
 
-### Adding Dependencies
-```bash
-uv add <package-name>           # Automatically updates pyproject.toml and uv.lock
-git add pyproject.toml uv.lock  # Commit both files
-```
+Update `__version__` in `src/osu_beatmap_pack_downloader/__init__.py` and `version` in `pyproject.toml`. Tag with the same string (`vX.Y.Z`) to trigger the release workflow.
 
-### Modifying CLI Arguments
-CLI uses `argparse` - modify the argument parser in `cli.py:main()` function. Remember to update README.md command-line options table.
+## Debugging tips
 
-## Debugging Tips
-
-- **Enable debug logging:** `--log-level DEBUG` provides detailed per-operation logs
-- **Check config file:** `osu_downloader_config.json` shows completed/failed state
-- **Inspect .part files:** Indicates interrupted downloads
-- **Monitor log file:** `osu_downloader.log` has full operation history
-- **Test single pack:** Use `--packs <num>` to test with one pack instead of ranges
+- **Logs:** `%APPDATA%\osu-beatmap-pack-downloader\osu_downloader.log` (DEBUG level on disk, INFO in the GUI log panel).
+- **Frozen-build issues:** `console=False` hides tracebacks. Temporarily flip to `console=True` in `osu-downloader.spec`, rebuild, run from a terminal to see what's wrong.
+- **Config wedged:** delete `%APPDATA%\osu-beatmap-pack-downloader\config.json` to reset to first-run.
+- **Pause stuck:** the per-pack `pause_events` map is keyed by pack number. If a pack was never `add_pack`ed, `pause()` is a no-op. Check via `manager.pause_events`.

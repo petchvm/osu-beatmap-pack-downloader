@@ -1,20 +1,25 @@
 [project]
 name = "osu-beatmap-pack-downloader"
-version = "0.1.0"
-description = "A powerful and user-friendly tool for automatically downloading osu! Beatmap Packs"
+version = "0.2.0"
+description = "A friendly desktop GUI for downloading osu! beatmap packs from packs.ppy.sh"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "requests>=2.31.0",
     "urllib3>=2.0.0",
+    "pystray>=0.19.5",
+    "pillow>=10.0.0",
 ]
 
 [project.scripts]
-osu-downloader = "osu_beatmap_pack_downloader.cli:main"
+osu-downloader = "osu_beatmap_pack_downloader.app:main"
+
+[project.gui-scripts]
+osu-downloader-gui = "osu_beatmap_pack_downloader.app:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [dependency-groups]
-dev = []
+dev = ["pyinstaller>=6.6.0"]
